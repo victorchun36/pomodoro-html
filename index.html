@@ -255,6 +255,7 @@
  
       const stopNoise = useCallback(() => {
         const a = audio.current;
+        a.noiseId++; // 作废还在等 AudioContext 解锁的 startNoise
         a.sources.forEach(s=>{ try{s.stop();}catch(e){} });
         a.sources = []; a.masterGain = null;
         if(a.dropTimer){ clearInterval(a.dropTimer); a.dropTimer=null; }
@@ -367,8 +368,10 @@
         default:             return s;
       }
     }
-    function useTimer(initialSeconds, onComplete) {
-      const [state, dispatch] = useReducer(timerReducer, { running:false, timeLeft:initialSeconds, total:initialSeconds, endAt:0 });
+    function useTimer(initialSeconds, onComplete, saved) {
+      const [state, dispatch] = useReducer(timerReducer, null, () => saved && saved.running
+        ? { running:true, timeLeft:Math.max(0, Math.ceil((saved.endAt - Date.now())/1000)), total:saved.total, endAt:saved.endAt }
+        : { running:false, timeLeft:initialSeconds, total:initialSeconds, endAt:0 });
       const completeRef = useRef(onComplete); completeRef.current = onComplete;
  
       useEffect(() => {
@@ -383,7 +386,7 @@
       useEffect(() => {
         if(state.running && state.timeLeft===0){
           dispatch({ type:'FINISH' });
-          if(completeRef.current) completeRef.current();
+          if(completeRef.current) completeRef.current(state.endAt);
         }
       }, [state.timeLeft, state.running]);
  
@@ -433,6 +436,83 @@
       );
     };
  
+    /* ===================== 画中画兼容 ===================== */
+    // 优先用 Document PiP；不支持时把画面画到 canvas，再走视频画中画
+    const hasDocPip = () => "documentPictureInPicture" in window;
+    const hasVideoPip = () => {
+      if(!HTMLCanvasElement.prototype.captureStream) return false;
+      const v = document.createElement("video");
+      return !!(document.pictureInPictureEnabled && v.requestPictureInPicture)
+        || !!(v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode("picture-in-picture"));
+    };
+
+    function useVideoPip(enabled, viewRef) {
+      const videoRef = useRef(null);
+      const [active, setActive] = useState(false);
+
+      useEffect(() => {
+        if(!enabled) return;
+        const canvas = document.createElement("canvas");
+        canvas.width = 360; canvas.height = 300;
+        const c = canvas.getContext("2d");
+        // 静态画面不会产生新帧，所以定时重画
+        const draw = () => {
+          const { timeLeft, mode, task } = viewRef.current;
+          const t = (task||"").trim();
+          c.fillStyle = ORANGE; c.fillRect(0,0,360,300);
+          c.fillStyle = "#fff"; c.textAlign = "center"; c.textBaseline = "middle";
+          c.font = `600 30px ${FONT}`;
+          c.fillText(t ? (mode==="break" ? `☕ ${t}` : t) : (mode==="break" ? "休息模式☕" : "工作模式👩🏻‍💻"), 180, 85, 320);
+          c.font = `700 104px ${FONT}`;
+          c.fillText(fmtMMSS(timeLeft), 180, 185, 330);
+        };
+        draw();
+        const video = document.createElement("video");
+        video.muted = true; video.playsInline = true;
+        video.srcObject = canvas.captureStream();
+        video.style.cssText = "position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;pointer-events:none";
+        document.body.appendChild(video);
+        video.play().catch(()=>{});
+        const id = setInterval(draw, 500);
+        const onEnter = () => setActive(true);
+        const onLeave = () => setActive(false);
+        const onMode = () => setActive(video.webkitPresentationMode==="picture-in-picture");
+        const onPause = () => { video.play().catch(()=>{}); };
+        video.addEventListener("enterpictureinpicture", onEnter);
+        video.addEventListener("leavepictureinpicture", onLeave);
+        video.addEventListener("webkitpresentationmodechanged", onMode);
+        video.addEventListener("pause", onPause);
+        videoRef.current = video;
+        return () => {
+          clearInterval(id);
+          video.removeEventListener("pause", onPause);
+          video.srcObject.getTracks().forEach(tr=>tr.stop());
+          video.remove(); videoRef.current = null;
+        };
+      }, [enabled]);
+
+      // 必须在点击事件里同步调用（Safari 要求用户手势）
+      const toggle = useCallback(() => {
+        const v = videoRef.current; if(!v) return;
+        v.play().catch(()=>{});
+        const fail = (e) => console.warn("画中画开启失败", e);
+        try {
+          if(v.requestPictureInPicture){
+            if(document.pictureInPictureElement===v) document.exitPictureInPicture().catch(fail);
+            else v.requestPictureInPicture().catch(fail);
+          } else {
+            v.webkitSetPresentationMode(v.webkitPresentationMode==="picture-in-picture" ? "inline" : "picture-in-picture");
+          }
+        } catch(e){ fail(e); }
+      }, []);
+
+      return { active, toggle };
+    }
+
+    /* ===================== 刷新续时 ===================== */
+    const TIMER_KEY = "pomodoro-timer";
+    const loadJSON = (key, fb) => { try { const v=JSON.parse(store.get(key)); return v==null ? fb : v; } catch(e){ return fb; } };
+
     /* ===================== 子组件 ===================== */
     const TimerRing = ({ timeLeft, total, running, flashId, showPlusOne, onPlusOneEnd, showTaskHint }) => {
       const frac = total>0 ? Math.max(0, Math.min(1, timeLeft/total)) : 0;
@@ -612,17 +692,22 @@
  
     /* ===================== 主应用 ===================== */
     function PomodoroApp() {
-      const [mode, setMode] = useState("work");
-      const [workStr, setWorkStr] = useState("25");
-      const [breakStr, setBreakStr] = useState("5");
-      const [volume, setVolume] = useState(0.3);
-      const [noiseType, setNoiseType] = useState("rain");
-      const [count, setCount] = useState(0);
-      const [task, setTask] = useState("");
+      const [saved] = useState(() => loadJSON(TIMER_KEY, {}));
+      const [mode, setMode] = useState(saved.mode || "work");
+      const [workStr, setWorkStr] = useState(saved.workStr || "25");
+      const [breakStr, setBreakStr] = useState(saved.breakStr || "5");
+      const [volume, setVolume] = useState(saved.volume ?? 0.3);
+      const [noiseType, setNoiseType] = useState(saved.noiseType || "rain");
+      const [count, setCount] = useState(() => parseInt(store.get("pomodoro-count"),10) || 0);
+      const [task, setTask] = useState(saved.task || "");
       const [doneInput, setDoneInput] = useState("");
-      const [doneItems, setDoneItems] = useState([]);
+      // 已完成事项带日期壳：标签页跨过零点后，「今日」不该还挂着昨天的条目
+      const [doneItems, setDoneItems] = useState(() => {
+        const p = loadJSON("pomodoro-done", null);
+        return p && p.date===todayStr() && Array.isArray(p.items) ? p.items : [];
+      });
       const [doneCopied, setDoneCopied] = useState(false);
-      const [history, setHistory] = useState([]);
+      const [history, setHistory] = useState(() => loadJSON("pomodoro-history", []));
       const [showHistory, setShowHistory] = useState(false);
       const [showAbandonConfirm, setShowAbandonConfirm] = useState(false);
       const [flashId, setFlashId] = useState(0);
@@ -641,20 +726,20 @@
       // 单一快照 ref：保存回调 / 计时结束时需要读到的最新值，避免散落多个 ref
       const latest = useRef({});
       latest.current = { mode, task, workMin, breakMin, volume };
-      const activeWorkMinRef = useRef(workMin); // 启动时锁定的工作时长，仅用于历史记录
+      const activeWorkMinRef = useRef(saved.activeWorkMin || workMin); // 启动时锁定的工作时长，仅用于历史记录
       const dispatchRef = useRef(null);
       const prevVolRef = useRef(0.3);
 
  
-      function handleComplete() {
+      function handleComplete(endAt) {
         const { mode, task, workMin, breakMin } = latest.current;
         setIsCelebrating(true); setTimeout(()=>setIsCelebrating(false), 1600);
         audio.stopNoise();
         audio.playAlert();
         setFlashId(id=>id+1);
         if(mode==="work"){
-          const now = new Date();
-          const entry = { date:todayStr(), time:`${pad2(now.getHours())}:${pad2(now.getMinutes())}`, min:activeWorkMinRef.current, task:task.trim()||"未命名任务" };
+          const end = new Date(endAt); // 刷新后补记时，用真正的结束时间
+          const entry = { date:`${end.getFullYear()}-${end.getMonth()+1}-${end.getDate()}`, time:`${pad2(end.getHours())}:${pad2(end.getMinutes())}`, min:activeWorkMinRef.current, task:task.trim()||"未命名任务" };
           setCount(c=>{ const n=c+1; store.set("pomodoro-count", String(n)); return n; });
           setHistory(hs=>{ const n=[entry,...hs].slice(0,50); store.set("pomodoro-history", JSON.stringify(n)); return n; });
           setShowPlusOne(true);
@@ -667,23 +752,22 @@
         }
       }
  
-      const timer = useTimer(workMin*60, handleComplete);
+      const timer = useTimer(curDuration, handleComplete, saved);
       dispatchRef.current = timer.dispatch;
+
+      useEffect(() => {
+        store.set(TIMER_KEY, JSON.stringify({ mode, task, workStr, breakStr, volume, noiseType,
+          running:timer.running, endAt:timer.endAt, total:timer.total, activeWorkMin:activeWorkMinRef.current }));
+      }, [mode, task, workStr, breakStr, volume, noiseType, timer.running, timer.endAt, timer.total]);
+
+      // 刷新后续上背景音；浏览器禁止自动播放时，会在第一次点击/按键后响起
+      useEffect(() => {
+        if(timer.running && timer.timeLeft>0) audio.startNoise({ type:noiseType, volume, mode }).catch(()=>{});
+      }, []);
  
       const isUrgent = mode==="work" && timer.running && timer.timeLeft>0 && timer.timeLeft<=60;
  
       useEffect(() => { audio.setMasterGain(volume); }, [volume, audio]);
- 
-      useEffect(() => {
-        const c = store.get("pomodoro-count"); if(c!=null) setCount(parseInt(c,10)||0);
-        const hh = store.get("pomodoro-history"); if(hh){ try{ setHistory(JSON.parse(hh)||[]); }catch(e){} }
-        // 已完成事项带日期壳：标签页跨过零点后，「今日」不该还挂着昨天的条目
-        const dn = store.get("pomodoro-done");
-        if(dn){ try{ const p=JSON.parse(dn);
-          if(p && p.date===todayStr() && Array.isArray(p.items)) setDoneItems(p.items);
-          else store.remove("pomodoro-done");
-        }catch(e){} }
-      }, []);
  
       const togglePlay = useCallback(async () => {
         if (mode === "break" && justFinishedWork) setJustFinishedWork(false);
@@ -789,15 +873,25 @@
         if(await copyText(text)){ setDoneCopied(true); setTimeout(()=>setDoneCopied(false), 1600); }
       }, [doneItems, audio]);
 
+      const [useDocPip] = useState(hasDocPip);
+      const [canVideoPip] = useState(() => !hasDocPip() && hasVideoPip());
+      const pipViewRef = useRef({});
+      pipViewRef.current = { timeLeft:timer.timeLeft, mode, task };
+      const videoPip = useVideoPip(canVideoPip, pipViewRef);
+      const pipActive = !!pipWindow || videoPip.active;
+
       const togglePip = useCallback(async () => {
-  audio.playClick();
-  if (pipWindow) return pipWindow.close();
-  const win = await window.documentPictureInPicture.requestWindow({ width: 180, height: 150 });
-  win.document.body.style.cssText = "margin:0;overflow:hidden;background:#1C1B17";
-  win.document.title = "番薯钟 🍠";
-  win.addEventListener('pagehide', () => setPipWindow(null));
-  setPipWindow(win);
-}, [pipWindow, audio]);
+        audio.playClick();
+        if(!useDocPip) return videoPip.toggle();
+        if(pipWindow) return pipWindow.close();
+        try {
+          const win = await window.documentPictureInPicture.requestWindow({ width: 180, height: 150 });
+          win.document.body.style.cssText = "margin:0;overflow:hidden;background:#1C1B17";
+          win.document.title = "番薯钟 🍠";
+          win.addEventListener('pagehide', () => setPipWindow(null));
+          setPipWindow(win);
+        } catch(e){ console.warn("画中画开启失败", e); }
+      }, [pipWindow, audio, useDocPip, videoPip.toggle]);
 
       useEffect(() => {
         return () => { if (pipWindow) pipWindow.close(); };
@@ -830,13 +924,13 @@
               h("button",{ key:label, onClick, "aria-label":label, className:"btn-press",
                 style:{width:52,height:52,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",background:bg,color:fg,transition:"background .2s"} }, icon)),
             // 画中画按钮 — 尺寸/颜色/风格与其他按钮保持一致
-            h("button",{
+            (useDocPip || canVideoPip) && h("button",{
               key: 'pip',
               onClick: togglePip,
               className: "btn-press",
-              "aria-label": pipWindow ? "关闭画中画" : "开启画中画",
-              style:{width:52,height:52,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",background:pipWindow ? ORANGE : BTN,color:TEXT_MAIN,transition:"background 0.2s"}
-            }, h(Icon,{name:"PictureInPicture",size:20,color:pipWindow?"#fff":TEXT_MAIN}))
+              "aria-label": pipActive ? "关闭画中画" : "开启画中画",
+              style:{width:52,height:52,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",background:pipActive ? ORANGE : BTN,color:TEXT_MAIN,transition:"background 0.2s"}
+            }, h(Icon,{name:"PictureInPicture",size:20,color:pipActive?"#fff":TEXT_MAIN}))
           ),
           h(DoneBox,{ value:doneInput, onChange:setDoneInput, onAdd:addDone,
             items:doneItems, onDeleteItem:deleteDone, onCopy:copyDone, copied:doneCopied }),

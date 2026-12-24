@@ -38,6 +38,7 @@
     const ALERT_GROUPS = [0, 1.1, 2.2];
     const PRESETS = [["25:5",25,5], ["50:10",50,10], ["90:20",90,20]];
     const MAX_MIN = 180;
+    const REQUIRE_TASK = false; // 改成 true 即恢复“没填任务先提示”
     const card = { width:"100%", borderRadius:16, padding:16, ...glass };
     const cardTitle = { color:TEXT_MAIN, fontSize:16, fontWeight:700, whiteSpace:"nowrap" };
     const statNum = { color:TEXT_MAIN, fontWeight:800, fontSize:22, lineHeight:1.1, fontFamily:FONT };
@@ -537,17 +538,24 @@
       );
     };
 
-    /* ===================== 今日已完成 ===================== */
-    const DoneBox = ({ value, onChange, onAdd, items, onDeleteItem, onCopy, copied }) => {
+    /* ===================== 分心念头 ===================== */
+    const DoneBox = ({ value, onChange, onAdd, items, onDeleteItem, onCopy, copied, running }) => {
+      // 列表默认收起，只显示条数；开始计时时自动收回，避免又被念头带走
+      const [open, setOpen] = useState(false);
+      useEffect(() => { if(running || items.length===0) setOpen(false); }, [running, items.length]);
       return h("div",{style:{width:"100%",borderRadius:16,...glass,overflow:"hidden"}},
         h("div",{style:{display:"flex",alignItems:"center",gap:10,padding:"7px 8px 7px 16px"}},
           h("input",{ type:"text", value, maxLength:60, onChange:e=>onChange(e.target.value),
             onKeyDown:e=>{ if(e.key==="Enter") onAdd(); },
-            placeholder:"完成了什么？记下来！",
+            placeholder:"分心了？记下就放下",
             style:{ flex:1,minWidth:0,padding:"11px 0",background:"transparent",border:"none",outline:"none",color:TEXT_MAIN,fontSize:15,fontFamily:FONT } }),
           h("button",{ onClick:onAdd, className:"btn-press",
             style:{padding:"9px 18px",borderRadius:10,fontWeight:500,background:BTN,color:TEXT_MAIN,fontSize:14,whiteSpace:"nowrap"} }, "记下")),
-        items.length>0 && h(Fragment,null,
+        items.length>0 && h("button",{ onClick:()=>setOpen(o=>!o), "aria-expanded":open,
+          style:{width:"100%",display:"flex",alignItems:"center",justifyContent:"space-between",padding:"9px 16px",background:"transparent",borderTop:"1px solid rgba(255,255,255,0.07)",color:TEXT_DIM,fontSize:12} },
+          h("span",null,`已记 ${items.length} 条`),
+          h(Icon,{name:open?"ChevronUp":"ChevronDown",size:15,color:TEXT_DIM})),
+        open && items.length>0 && h(Fragment,null,
           h("div",{style:{maxHeight:200,overflowY:"auto",borderTop:"1px solid rgba(255,255,255,0.07)"}},
             items.map((d,i)=>
               h("div",{key:d.id,style:{padding:"0 16px"}},
@@ -613,8 +621,8 @@
     /* ===================== 主应用 ===================== */
     function PomodoroApp() {
       const [mode, setMode] = useState("work");
-      const [workStr, setWorkStr] = useState("25");
-      const [breakStr, setBreakStr] = useState("5");
+      const [workStr, setWorkStr] = useState("5");
+      const [breakStr, setBreakStr] = useState("1");
       const [volume, setVolume] = useState(0.3);
       const [noiseType, setNoiseType] = useState("rain");
       const [count, setCount] = useState(0);
@@ -633,8 +641,8 @@
       const hintActiveRef = useRef(false);
       const [pipWindow, setPipWindow] = useState(null);
  
-      const workMin = parseMin(workStr, 25);
-      const breakMin = parseMin(breakStr, 5);
+      const workMin = parseMin(workStr, 5);
+      const breakMin = parseMin(breakStr, 1);
       const curDuration = (mode==="work" ? workMin : breakMin) * 60;
  
       const audio = useAudio();
@@ -689,7 +697,7 @@
         if (mode === "break" && justFinishedWork) setJustFinishedWork(false);
         audio.playClick();
         if(timer.running) return; // 番茄一旦开始就不能暂停，只能走完或放弃
-        if(!task.trim() && !hintActiveRef.current) {
+        if(REQUIRE_TASK && !task.trim() && !hintActiveRef.current) {
           setShowTaskHint(true); hintActiveRef.current = true;
           setTimeout(() => { setShowTaskHint(false); hintActiveRef.current = false; }, 3000);
           return;
@@ -809,7 +817,7 @@
         
         h("div",{style:{width:"100%",maxWidth:390,display:"flex",flexDirection:"column",alignItems:"center",gap:16,padding:"16px",position:"relative",zIndex:1}},
           h("div",{style:{width:"100%",position:"relative"}},
-            h("input",{ type:"text", value:task, disabled:timer.running, maxLength:20, onChange:e=>setTask(e.target.value), placeholder:"请输入当前任务…",
+            h("input",{ type:"text", value:task, disabled:timer.running, maxLength:20, onChange:e=>setTask(e.target.value), placeholder:"具体需要完成什么？",
               style:{ width:"100%",borderRadius:12,padding:"12px 16px",textAlign:"center",outline:"none",...glass,color:TEXT_MAIN,fontSize:18,opacity:timer.running?0.6:1,cursor:timer.running?"not-allowed":"text",fontFamily:FONT } }),
             timer.running && h("span",{style:{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)"}}, h(Icon,{name:"Lock",size:12,color:ORANGE}))),
           
@@ -839,7 +847,7 @@
             }, h(Icon,{name:"PictureInPicture",size:20,color:pipWindow?"#fff":TEXT_MAIN}))
           ),
           h(DoneBox,{ value:doneInput, onChange:setDoneInput, onAdd:addDone,
-            items:doneItems, onDeleteItem:deleteDone, onCopy:copyDone, copied:doneCopied }),
+            items:doneItems, onDeleteItem:deleteDone, onCopy:copyDone, copied:doneCopied, running:timer.running }),
           h("div",{style:{width:"100%",display:"flex",alignItems:"center",justifyContent:"space-between",padding:"0 4px"}},
             h("div",{style:{display:"flex",alignItems:"center",gap:8}},
               h("span",{style:{fontSize:22}},"🍠"),
